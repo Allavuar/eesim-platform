@@ -5,10 +5,13 @@
   "license": "UNLICENSED",
   "type": "module",
   "scripts": {
-    "build": "node build.mjs ../frontend/public/sim"
+    "build": "node build.mjs ../frontend/public/sim",
+    "build:artifact": "node build-artifact.mjs",
+    "test": "node test/smoke.mjs"
   },
   "devDependencies": {
     "@fontsource/ibm-plex-mono": "^5.2.7",
-    "@fontsource/ibm-plex-sans-condensed": "^5.2.7"
+    "@fontsource/ibm-plex-sans-condensed": "^5.2.7",
+    "playwright": "1.63.0"
   }
 }

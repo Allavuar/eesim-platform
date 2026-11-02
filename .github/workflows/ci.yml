@@ -57,3 +57,20 @@ jobs:
       - name: Тесты API
         working-directory: backend
         run: npm ci --no-audit --no-fund && npm test
+
+  simulator-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: simulator/package-lock.json
+      - name: Сборка артефакта и проверка в браузере
+        working-directory: simulator
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          npm run build:artifact
+          npm test
