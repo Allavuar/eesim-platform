@@ -1,0 +1,12 @@
+node_modules/
+dist/
+frontend/public/sim/
+.env
+*.log
+coverage/
+
+.DS_Store
+*.tgz
+*.zip
+.idea/
+.vscode/

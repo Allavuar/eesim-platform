@@ -1,0 +1,154 @@
+# Диспетчер ЕЭС — многопользовательская версия.
+# Запуск: cp .env.example .env && (заполнить секреты) && docker compose up -d --build
+# HTTPS с Let's Encrypt: docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+name: eesim
+
+x-restart: &restart
+  restart: unless-stopped
+
+networks:
+  edge: {}
+  internal:
+    internal: true
+
+volumes:
+  pgdata: {}
+  redisdata: {}
+  backups: {}
+
+services:
+  postgres:
+    <<: *restart
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?}
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    command: ["postgres", "-c", "max_connections=200", "-c", "statement_timeout=30s", "-c", "idle_in_transaction_session_timeout=60s", "-c", "password_encryption=scram-sha-256"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    shm_size: 256mb
+
+  pgbouncer:
+    <<: *restart
+    build: ./infra/pgbouncer
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${POSTGRES_DB}
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      PGB_DEFAULT_POOL_SIZE: ${PGB_DEFAULT_POOL_SIZE:-50}
+      PGB_MAX_CLIENT_CONN: ${PGB_MAX_CLIENT_CONN:-2000}
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [internal]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  redis:
+    <<: *restart
+    image: redis:7-alpine
+    # entrypoint образа запускает redis-server от пользователя redis
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?}", "--appendonly", "yes", "--maxmemory", "${REDIS_MAXMEMORY:-256mb}", "--maxmemory-policy", "noeviction", "--protected-mode", "yes"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    volumes:
+      - redisdata:/data
+    networks: [internal]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    <<: *restart
+    build: ./backend
+    init: true
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      APP_ORIGIN: ${APP_ORIGIN:?}
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@pgbouncer:6432/${POSTGRES_DB}
+      DATABASE_URL_DIRECT: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      DB_POOL_MIN: ${DB_POOL_MIN:-10}
+      DB_POOL_MAX: ${DB_POOL_MAX:-100}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      SMTP_HOST: ${SMTP_HOST:?}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:-true}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      MAIL_FROM: ${MAIL_FROM:?}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      postgres: { condition: service_healthy }
+      pgbouncer: { condition: service_started }
+      redis: { condition: service_healthy }
+    networks: [internal, edge]
+    deploy:
+      replicas: ${BACKEND_REPLICAS:-2}
+      resources:
+        limits: { memory: 512m }
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  frontend:
+    <<: *restart
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    environment:
+      BACKEND_UPSTREAM: backend:3000
+      CSP_EXTRA: ${CSP_EXTRA:-}
+    depends_on:
+      backend: { condition: service_healthy }
+    networks: [edge]
+    ports:
+      - "${HTTP_BIND:-127.0.0.1}:${HTTP_PORT:-8080}:8080"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  backup:
+    <<: *restart
+    build: ./infra/backup
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB}
+      BACKUP_HOUR: ${BACKUP_HOUR:-21}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - backups:/backups
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [internal]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  # Тестовый почтовый сервер для разработки: docker compose --profile devmail up -d
+  # Письма видны на http://127.0.0.1:8025. В .env: SMTP_HOST=mailpit SMTP_PORT=1025 SMTP_REQUIRE_TLS=false
+  mailpit:
+    image: axllent/mailpit:latest
+    profiles: [devmail]
+    networks: [internal, edge]
+    ports:
+      - "127.0.0.1:8025:8025"

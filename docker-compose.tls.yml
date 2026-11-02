@@ -1,0 +1,45 @@
+# HTTPS: Traefik получает сертификат Let's Encrypt для DOMAIN и проксирует трафик на frontend.
+# Требования: DNS-запись DOMAIN указывает на сервер, порты 80 и 443 открыты.
+services:
+  traefik:
+    image: traefik:v3.3
+    restart: unless-stopped
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=eesim_edge
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.http.tls.certresolver=le
+      - --certificatesresolvers.le.acme.email=${ACME_EMAIL:?}
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.le.acme.httpchallenge.entrypoint=web
+      - --accesslog=true
+      - --log.level=WARN
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - letsencrypt:/letsencrypt
+    networks: [edge]
+    security_opt: [no-new-privileges:true]
+
+  frontend:
+    environment:
+      CSP_EXTRA: "; upgrade-insecure-requests"
+    ports: !reset []
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.eesim.rule=Host(`${DOMAIN:?}`)
+      - traefik.http.routers.eesim.entrypoints=websecure
+      - traefik.http.routers.eesim.tls.certresolver=le
+      - traefik.http.routers.eesim.middlewares=eesim-sec
+      - traefik.http.middlewares.eesim-sec.headers.stsSeconds=31536000
+      - traefik.http.middlewares.eesim-sec.headers.stsIncludeSubdomains=true
+      - traefik.http.services.eesim.loadbalancer.server.port=8080
+
+volumes:
+  letsencrypt: {}

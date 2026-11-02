@@ -1,0 +1,21 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg: #0b1116;
+  --color-panel: #121c24;
+  --color-panel2: #172430;
+  --color-line: #24343f;
+  --color-fg: #dce6ea;
+  --color-muted: #8aa0ab;
+  --color-accent: #4cc3e6;
+  --color-ok: #3fd08a;
+  --color-warn: #e8c547;
+  --color-crit: #ff6b5e;
+  --font-sans: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+html, body, #root { height: 100%; }
+body { background: var(--color-bg); color: var(--color-fg); font-family: var(--font-sans); -webkit-font-smoothing: antialiased; }
+::selection { background: rgba(76, 195, 230, .35); }
+input, select, textarea { color-scheme: dark; }
