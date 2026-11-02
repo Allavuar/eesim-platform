@@ -161,7 +161,7 @@ cd ../frontend && npm ci && npm run dev               # http://localhost:5173, /
 
 ## Репозиторий и лицензия
 
-- Изменения идут в `main` коммитами с описанием; каждая выданная версия помечена тегом (`v51`, `v52`…).
+- Изменения идут в `main` коммитами с описанием; номер версии — в `simulator/VERSION` и в первой строке коммита (`v52: …`).
 - Проверки CI (`.github/workflows/ci.yml`, GitHub Actions): проверка типов, сборка backend и frontend с тренажёром, тесты API на PostgreSQL и Redis.
 - Секреты в репозиторий не попадают: `.env` в `.gitignore`, образец — `.env.example`.
 - Тренажёр: единственный исходник — `simulator/src/`. Одностраничная версия (артефакт): `cd simulator && npm run build:artifact`; проверка: `npm test`.
