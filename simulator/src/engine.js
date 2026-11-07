@@ -96,6 +96,14 @@ const CFG = {
     aopch: [{ f: 51.0, t: 0.5, act: 'IRT' }, { f: 51.2, t: 1.0, act: 'WIND' }, { f: 51.3, t: 1.0, act: 'PV' }, { f: 51.4, t: 1.5, act: 'OG' }],
     aosn: { u: 0.85, t: 6, tRepeat: 3, step: 0.10, maxSteps: 3 },
     zmn: { u: 0.70, t: 0.5 },
+    // защиты электроустановок потребителей по напряжению (на шинах НН потребителя, о.е. Uном). Типовые — уточнить по ЭСП РК
+    uprot: {
+      lo1: { u: 0.85, t: 20, step: 0.25 },  // длительное снижение: ступенями по 25 % (II–III категория), повтор каждые 20 с
+      lo2: { u: 0.75, t: 5 },               // глубокое снижение: вся нагрузка II–III категории
+      lo3: { u: 0.60, t: 2 },               // почти потеря напряжения: всё, I категория уходит на свой резерв (АВР)
+      hi1: { u: 1.15, t: 5, step: 0.5 },    // повышение: половина II–III категории (защита электроники, ИБП)
+      hi2: { u: 1.25, t: 0.5 }              // опасное повышение: всё
+    },
     aopn: { kV500: 545, t: 3 },
     aopo: { warn: 1.0, act: 1.15, tAct: 15, trip: 1.3, tTrip: 120 },
     lapnu: { pDRT: 1600, dDRT: 150, pOG: 1100 },
@@ -367,7 +375,7 @@ class Sim {
     const m = this.model;
     this.t = 0; this.clock0 = CFG.startHour * 3600;
     this.log = []; this.logSeq = 0; this.queue = [];
-    this.flags = { arcm: true, dar: CFG.pa.dar, achr: true, chapv: true, aosn: true, aopo: true, lapnu: true, alar: true, chda: true, aopch: true, aopn: true, zmn: true, nextBreakerFail: false };
+    this.flags = { arcm: true, dar: CFG.pa.dar, achr: true, chapv: true, aosn: true, aopo: true, lapnu: true, alar: true, chda: true, aopch: true, aopn: true, zmn: true, uprot: true, nextBreakerFail: false };
     this.score = { value: CFG.score.start, pen: { f: 0, u: 0, ovl: 0, ens: 0, blackout: 0 }, bonus: 0, ensMWh: 0, normalTime: 0, viol: [] };
     this.violActive = {};
     this.trend = { fast: [], slow: [], lastFast: -1, lastSlow: -1 };
@@ -706,12 +714,12 @@ class Sim {
     for (let k = 0; k < n; k++) {
       const b = this.buses[bl[k]];
       const pv = gi[k].hasV && !qlim[k];
-      V[k] = b.live && b.V > 0.5 && b.V < 1.4 ? b.V : (gi[k].hasV ? gi[k].vset : 1);
+      V[k] = !(ov && ov.flat) && b.live && b.V > 0.5 && b.V < 1.4 ? b.V : (gi[k].hasV ? gi[k].vset : 1);
       if (pv) V[k] = gi[k].vset;
-      th[k] = b.live ? b.th : 0;
+      th[k] = b.live && !(ov && ov.flat) ? b.th : 0;
     }
     const th0 = th[ref]; for (let k = 0; k < n; k++) th[k] -= th0;
-    let lam = isl.lam || 0;
+    let lam = ov && ov.flat ? 0 : (isl.lam || 0);
     let result = null;
     for (let outer = 0; outer < 6; outer++) {
       const isPV = new Array(n), Qfix = new Float64Array(n);
@@ -730,7 +738,7 @@ class Sim {
       const nEq = n + (m - 1 - (n - 1)); // = n + nPQ
       const Pc = new Float64Array(n), Qc = new Float64Array(n);
       let ok = false, it = 0, maxF = 0;
-      for (it = 0; it < 25; it++) {
+      for (it = 0; it < (ov && ov.flat ? 60 : 25); it++) {
         for (let i = 0; i < n; i++) {
           let p = 0, q = 0; const Gi = G[i], Bi = Bm[i];
           for (let j = 0; j < n; j++) {
@@ -812,6 +820,8 @@ class Sim {
       for (const br of this.branches) {
         if (!br.closed) continue;
         const i = loc.get(br.f), j = loc.get(br.t); if (i == null || j == null) continue;
+        // угол имеет смысл только между шинами с напряжением: при лавине напряжения (U → 0) угол случайный — это не асинхронный ход
+        if (V[i] < 0.5 || V[j] < 0.5) continue;
         const d = Math.abs(th[i] - th[j]) * 180 / Math.PI;
         if (d > maxAng) maxAng = d;
         angBr.push([br, d]);
@@ -908,6 +918,29 @@ class Sim {
   }
 
   handleDivergence(isl, res) {
+    // сначала повтор расчёта с «плоского» старта: после резкого сброса нагрузки старое решение — плохое начальное приближение
+    if (!this._flatTry) { this._flatTry = true; const r = this.solveIsland(isl, { flat: true }); this._flatTry = false; if (r.ok) return r; }
+    // перевозбуждение трансформаторов: РПН в крайнем положении «добавляет» напряжение к уже высокому — защита (24) отключает трансформатор
+    if (!this._flatTry) {
+      const set = new Set(isl.buses);
+      // кандидаты: трансформаторы, у которых РПН сильно повышает напряжение (a < 0.95); пробуем по одному, с самого «повышающего»
+      const cand = this.branches.filter(br => br.kind === 'trafo' && br.closed && set.has(br.f) && br.a < 0.95).sort((x, y) => x.a - y.a).slice(0, 6);
+      const seen = new Set();
+      for (const br of cand) {
+        if (seen.has(br.f + '>' + br.t)) continue; seen.add(br.f + '>' + br.t);
+        const twins = this.branches.filter(x => x.kind === 'trafo' && x.closed && x.f === br.f && x.t === br.t), a = br.a, aT = twins.map(x => x.a);
+        twins.forEach(x => x.a = 1);
+        this._flatTry = true; const r = this.solveIsland(isl, { flat: true }); this._flatTry = false;
+        twins.forEach((x, i) => x.a = aT[i]);
+        if (!r.ok) continue;
+        const k = r.loc.get(br.f), vlv = k != null ? r.V[k] / a : 0;
+        if (vlv < 1.25) continue;
+        this.addLog('РЗ', 'alarm', 'Повышение напряжения: ' + this.buses[br.f].name + ' U=' + Math.round(r.V[k] * 100) + ' %, РПН в положении «повышение» дал бы на стороне НН ≈' + Math.round(vlv * 100) + ' %. Защита от перевозбуждения (24) отключила ' + twins.map(x => x.name).join(', ') + '. Снизьте напряжение (уставки U станций, реакторы, отключение слабо загруженных длинных линий), верните РПН и включите трансформатор.');
+        for (const x of twins) this.openBranch(x, 'защита от перевозбуждения (24)', true);
+        this.rerun = true;
+        return null;
+      }
+    }
     const key = isl.buses[0];
     this.lfFailCount[key] = (this.lfFailCount[key] || 0) + 1;
     if (res.maxAng > CFG.pa.alar.sepDeg && this.flags.alar) {
@@ -1412,6 +1445,7 @@ class Sim {
       if (br.tm.dz3 > 0) T.push({ label: 'ДЗ III ст. ' + br.name, left: CFG.rz.dz3.t - br.tm.dz3, total: CFG.rz.dz3.t, kind: 'pa' });
     }
     for (const l of this.loads) {
+      { const up = CFG.pa.uprot; for (const [k, nm] of [['ulo3', 'ЗНН III ст. '], ['ulo2', 'ЗНН II ст. '], ['ulo1', 'ЗНН I ст. '], ['uhi2', 'ЗПН II ст. '], ['uhi1', 'ЗПН I ст. ']]) if (l.tm[k] > 0) { const ts = up[k.slice(1)].t; T.push({ label: nm + l.name, left: ts - l.tm[k], total: ts, kind: 'pa' }); break; } }
       if (l.tm.aosn > 0) { const tset = l.tm.aosnN ? CFG.pa.aosn.tRepeat : CFG.pa.aosn.t; T.push({ label: 'АОСН ' + l.name, left: tset - l.tm.aosn, total: tset, kind: 'pa' }); }
       let t2 = 0, k2 = -1; for (const b of l.blocks) if (b.on && b.role === 'achr' && b.t2 > t2) { t2 = b.t2; k2 = b.stage; }
       if (k2 >= 0) T.push({ label: 'АЧР-II ' + l.name, left: CFG.pa.achr2.t[k2] - t2, total: CFG.pa.achr2.t[k2], kind: 'pa' });
@@ -1506,7 +1540,9 @@ class Sim {
     for (const b of (all ? off : off.slice(-1))) { b.on = true; b.reason = ''; mw += b.frac * l.P0; }
     if (!mw) return;
     this.updServed(l); this.dirty = true;
-    this.addLog('Диспетчер', 'info', l.name + ': включено ' + mw.toFixed(0) + ' МВт' + (this.buses[l.bi].live ? '.' : ' (шина без напряжения).'));
+    const bv = this.buses[l.bi], up = CFG.pa.uprot;
+    const warnU = bv.live && (bv.V < up.lo1.u || bv.V > up.hi1.u) ? ' Внимание: U=' + Math.round(bv.V * 100) + ' % — защита по напряжению может отключить нагрузку снова. Сначала поднимите (снизьте) напряжение: РПН, БСК/ШР, уставки U станций.' : '';
+    this.addLog('Диспетчер', warnU ? 'warn' : 'info', l.name + ': включено ' + mw.toFixed(0) + ' МВт' + (bv.live ? '.' : ' (шина без напряжения).') + warnU);
   }
 
   /* ---------------- ПА: ДАР, ЛАПНУ ---------------- */
@@ -1816,6 +1852,21 @@ class Sim {
   }
 
   /* ---------------- защиты и ПА по времени ---------------- */
+  /* защиты потребителей по напряжению: ЗНН (минимальное) и ЗПН (максимальное) */
+  uProt(l, b, dt) {
+    const up = CFG.pa.uprot, V = b.V, kv = (V * b.kv).toFixed(1) + ' кВ (' + Math.round(V * 100) + ' %)';
+    if (!l.blocks.some(k => k.on)) { for (const k of ['ulo1', 'ulo2', 'ulo3', 'uhi1', 'uhi2']) l.tm[k] = 0; return; }
+    const off = (all, reason) => { let mw = 0; for (const k of l.blocks) if (k.on && (all || k.role !== 'I')) { k.on = false; k.reason = reason; k.tm = 0; mw += k.frac * l.P0; } if (mw > 0) this.fx('shed', l); return mw; };
+    const done = (mw, txt) => { if (mw < 0.05) return; this.updServed(l); this.dirty = true; this.addLog('РЗ', 'alarm', l.name + ': ' + txt + ' U=' + kv + ', отключено ' + mw.toFixed(0) + ' МВт. Включение — после восстановления напряжения, по команде диспетчера.'); };
+    if (this.tmr(l, 'ulo3', V < up.lo3.u, dt, up.lo3.t)) done(off(true, 'ЗНН'), 'ЗНН III ст. (почти нет напряжения) — отключены все фидеры, I категория перешла на резервное питание.');
+    else if (this.tmr(l, 'ulo2', V < up.lo2.u, dt, up.lo2.t)) done(off(false, 'ЗНН'), 'ЗНН II ст. (глубокое снижение) — отключена нагрузка II–III категории.');
+    else if (V < up.lo1.u) {
+      l.tm.ulo1 = (l.tm.ulo1 || 0) + dt;
+      if (l.tm.ulo1 >= up.lo1.t) { l.tm.ulo1 = 0; done(this.shedLoad(l, up.lo1.step, 'ЗНН'), 'ЗНН I ст. (длительное снижение напряжения) — отключена ступень ' + up.lo1.step * 100 + ' %.'); }
+    } else l.tm.ulo1 = 0;
+    if (this.tmr(l, 'uhi2', V > up.hi2.u, dt, up.hi2.t)) done(off(true, 'ЗПН'), 'ЗПН II ст. (опасное повышение напряжения) — отключены все фидеры.');
+    else if (this.tmr(l, 'uhi1', V > up.hi1.u, dt, up.hi1.t)) done(this.shedLoad(l, up.hi1.step, 'ЗПН'), 'ЗПН I ст. (повышение напряжения) — отключена половина нагрузки II–III категории.');
+  }
   tmr(obj, key, cond, dt, tset) { // таймер срабатывания
     if (cond) { obj.tm[key] = (obj.tm[key] || 0) + dt; if (obj.tm[key] >= tset) { obj.tm[key] = -1e9; return true; } }
     else if (obj.tm[key]) obj.tm[key] = 0;
@@ -1918,6 +1969,7 @@ class Sim {
         if (mw) { this.updServed(l); this.dirty = true; this.addLog('РЗ', 'warn', l.name + ': ЗМН — отключено ' + mw.toFixed(0) + ' МВт двигательной нагрузки.'); }
         l.tm.zmn = 0;
       }
+      if (this.flags.uprot !== false) this.uProt(l, b, dt);
     }
     // ветви: АОПО, ДЗ-III, нагрев, АОПН, РПН
     const th = CFG.thermal;
@@ -1961,7 +2013,8 @@ class Sim {
         const out = Math.abs(err) > db && lv.V > 0.5;
         // выдержки по уровням каскада: верхний уровень быстрее, нижний медленнее (типовое)
         const base = br.kvLv >= 110 ? 30 : br.kvLv >= 35 ? 60 : br.kv >= 110 ? 60 : 90;
-        const tset = br.tm.rpnStep ? base / 2 : base;
+        // ускоренный режим АРКТ: при большом отклонении (> 8 %) шаг каждые 5 с — успеть до защит потребителей по U
+        const tset = Math.abs(err) > 0.08 ? 5 : br.tm.rpnStep ? base / 2 : base;
         if (this.tmr(br, 'rpn', out, dt, tset)) {
           const np = clamp(r.pos + (err < 0 ? -1 : 1), r.min, r.max);
           br.tm.rpn = 0;
@@ -2174,7 +2227,7 @@ class Sim {
   falseTrip(br) { this.addLog('Инструктор', 'warn', br.name + ': ложное срабатывание защиты.'); this.openBranch(br, 'ложное срабатывание РЗ', true); this.planAPV(br, '3ф'); }
   windDrop() { this.wx.windOverride = { v: 0.05, tau: 15, until: this.t + 900 }; this.addLog('Инструктор', 'warn', 'Сброс ветра: скорость ветра падает ниже рабочей на 15 мин.'); }
   cloudFront() { this.wx.cloudOverride = { v: 0.2, until: this.t + 600 }; this.wx.cloud = 0.2; this.addLog('Инструктор', 'warn', 'Облачный фронт над СЭС на 10 мин.'); }
-  setFlag(k, v) { this.flags[k] = v; this.addLog('Диспетчер', 'info', ({ arcm: 'АРЧМ', dar: 'ДАР', achr: 'АЧР', chapv: 'ЧАПВ', aosn: 'АОСН', aopo: 'АОПО', lapnu: 'ЛАПНУ', alar: 'АЛАР', chda: 'ЧДА', aopch: 'АОПЧ', aopn: 'АОПН', zmn: 'ЗМН' }[k] || k) + (v ? ' введена в работу.' : ' выведена из работы.')); }
+  setFlag(k, v) { this.flags[k] = v; this.addLog('Диспетчер', 'info', ({ arcm: 'АРЧМ', dar: 'ДАР', achr: 'АЧР', chapv: 'ЧАПВ', aosn: 'АОСН', aopo: 'АОПО', lapnu: 'ЛАПНУ', alar: 'АЛАР', chda: 'ЧДА', aopch: 'АОПЧ', aopn: 'АОПН', zmn: 'ЗМН', uprot: 'Защиты потребителей по U' }[k] || k) + (v ? ' введена в работу.' : ' выведена из работы.')); }
 
   selfTest() {
     const m = this.mainIsland();
